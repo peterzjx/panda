@@ -208,7 +208,10 @@ static void honda_pt_steer_tx(uint32_t now) {
       (age_us < HONDA_PT_STEER_BYPASS_TIMEOUT_US)) {
     CANPacket_t out = honda_pt_steer_buf;
     uint8_t next_cnt = (honda_pt_steer_radar_cnt + 1U) & 0x3U;
-    out.data[4] = (uint8_t)(next_cnt << 4U);
+    // Preserve bits 6-7 (STEER_DOWN_TO_ZERO / HAPTIC_WARNING); only replace the counter (4-5).
+    // Clearing bit 6 here made our TJA request inconsistent with the radar's forwarded frame and
+    // the EPS alternated active/inactive every 10 ms.
+    out.data[4] = (uint8_t)((out.data[4] & 0xC0U) | (next_cnt << 4U));
     // Recompute 4-bit Honda checksum for 0xE4 (len 5)
     uint8_t sum = 0xEU + 0x4U;
     for (uint32_t j = 0U; j < 5U; j++) {
