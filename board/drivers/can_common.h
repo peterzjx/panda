@@ -159,8 +159,22 @@ bool can_check_checksum(CANPacket_t *packet) {
 }
 
 #define HONDA_PT_STEER_BYPASS_PARAM 256U
+// Predictive mode: instead of firing a fixed delay after the radar's frame, estimate the radar's
+// 100 Hz phase and fire HONDA_PT_STEER_LEAD_US *before* the next slot. The radar controller then
+// finds the bus busy, defers, and its copy carries the same counter we already sent, so the EPS
+// acts on ours and ignores the radar's repeat.
+#define HONDA_PT_STEER_PREDICTIVE_PARAM 512U
 #define HONDA_PT_STEER_BYPASS_TIMEOUT_US 25000U
-#define HONDA_PT_STEER_BYPASS_DELAY_US 5000U
+#define HONDA_PT_STEER_BYPASS_DELAY_US 1000U  // legacy post-RX delay (non-predictive)
+#define HONDA_PT_STEER_PERIOD_NOM_US 10000U
+#define HONDA_PT_STEER_PERIOD_MIN_US 8000U
+#define HONDA_PT_STEER_PERIOD_MAX_US 12000U
+#define HONDA_PT_STEER_LEAD_NOM_US 400U       // must exceed one 0xE4 frame time (~230 us @ 500 kbit/s)
+#define HONDA_PT_STEER_LEAD_MIN_US 300U
+#define HONDA_PT_STEER_LEAD_MAX_US 2500U
+#define HONDA_PT_STEER_LEAD_STEP_UP_US 50U
+#define HONDA_PT_STEER_LEAD_STEP_DOWN_US 5U
+#define HONDA_PT_STEER_RETRY_WINDOW_US 1500U
 
 static CANPacket_t honda_pt_steer_buf;
 static uint32_t honda_pt_steer_ts = 0U;
@@ -169,9 +183,47 @@ static uint32_t honda_pt_steer_fire_ts = 0U;
 static uint8_t honda_pt_steer_radar_cnt = 0U;
 static bool honda_pt_steer_armed = false;
 
+// Predictive scheduler state (only used when HONDA_PT_STEER_PREDICTIVE_PARAM is set)
+static uint32_t honda_pt_steer_period_us = HONDA_PT_STEER_PERIOD_NOM_US;
+static uint32_t honda_pt_steer_lead_us = HONDA_PT_STEER_LEAD_NOM_US;
+static uint32_t honda_pt_steer_last_rx_ts = 0U;
+static uint32_t honda_pt_steer_last_fire_ts = 0U;
+static uint8_t honda_pt_steer_obs_cnt = 0U;
+static bool honda_pt_steer_obs_valid = false;
+static bool honda_pt_steer_fired = false;
+static bool honda_pt_steer_eps_active = false;
+
 static bool honda_pt_steer_bypass_enabled(void) {
   return (current_safety_mode == SAFETY_HONDA_BOSCH) &&
-         ((current_safety_param & HONDA_PT_STEER_BYPASS_PARAM) != 0U);
+         ((current_safety_param & (HONDA_PT_STEER_BYPASS_PARAM | HONDA_PT_STEER_PREDICTIVE_PARAM)) != 0U);
+}
+
+static bool honda_pt_steer_predictive(void) {
+  return (current_safety_param & HONDA_PT_STEER_PREDICTIVE_PARAM) != 0U;
+}
+
+static void honda_pt_steer_tx(uint32_t now) {
+  uint32_t age_us = now - honda_pt_steer_ts;
+  if (honda_pt_steer_pending && (controls_allowed || controls_allowed_lateral) &&
+      (age_us < HONDA_PT_STEER_BYPASS_TIMEOUT_US)) {
+    CANPacket_t out = honda_pt_steer_buf;
+    uint8_t next_cnt = (honda_pt_steer_radar_cnt + 1U) & 0x3U;
+    out.data[4] = (uint8_t)(next_cnt << 4U);
+    // Recompute 4-bit Honda checksum for 0xE4 (len 5)
+    uint8_t sum = 0xEU + 0x4U;
+    for (uint32_t j = 0U; j < 5U; j++) {
+      uint8_t b = out.data[j];
+      sum += (uint8_t)(b & 0xFU) + (uint8_t)(b >> 4U);
+    }
+    out.data[4] |= (uint8_t)((8U - sum) & 0xFU);
+    can_set_checksum(&out);
+    tx_buffer_overflow += can_push(can_queues[1], &out) ? 0U : 1U;
+    process_can(CAN_NUM_FROM_BUS_NUM(1));
+    honda_pt_steer_last_fire_ts = now;
+    honda_pt_steer_fired = true;
+  } else {
+    honda_pt_steer_pending = false;
+  }
 }
 
 static void honda_pt_steer_bypass_rx(const CANPacket_t *to_push) {
@@ -179,35 +231,73 @@ static void honda_pt_steer_bypass_rx(const CANPacket_t *to_push) {
     return;
   }
   uint32_t now = microsecond_timer_get();
-  if ((to_push->bus == 1U) && (to_push->addr == 0xE4U) && (GET_LEN(to_push) == 5U)) {
-    if (honda_pt_steer_pending) {
-      honda_pt_steer_radar_cnt = (to_push->data[4] >> 4U) & 0x3U;
-      honda_pt_steer_fire_ts = now + HONDA_PT_STEER_BYPASS_DELAY_US;
-      honda_pt_steer_armed = true;
-    } else {
+  const bool is_radar_steer = (to_push->bus == 1U) && (to_push->addr == 0xE4U) && (GET_LEN(to_push) == 5U);
+  uint8_t radar_cnt = is_radar_steer ? (uint8_t)((to_push->data[4] >> 4U) & 0x3U) : 0U;
+  // A repeated counter is the radar's arbitration retry, not a new slot.
+  const bool radar_new = is_radar_steer && (!honda_pt_steer_obs_valid || (radar_cnt != honda_pt_steer_obs_cnt));
+
+  // EPS latch, used for the lead feedback loop: STEER_STATUS.STEER_CONTROL_ACTIVE = data[4] bit 3
+  if ((to_push->bus == 1U) && (to_push->addr == 0x18FU) && (GET_LEN(to_push) >= 5U)) {
+    honda_pt_steer_eps_active = (to_push->data[4] & 0x08U) != 0U;
+  }
+
+  if (honda_pt_steer_predictive()) {
+    // Fire only in the gap before the radar's *next* frame. If this callback is the radar's new
+    // frame itself, we are already too late: skip this slot rather than collide on the same ID.
+    if (honda_pt_steer_pending && honda_pt_steer_obs_valid && !honda_pt_steer_fired && !radar_new &&
+        ((int32_t)(now - honda_pt_steer_fire_ts) >= 0)) {
+      honda_pt_steer_tx(now);
+    }
+
+    if (radar_new) {
+      // When the radar's copy is just our arbitration retry, anchor the phase model to the nominal
+      // slot instead, so the retry does not push the next fire late.
+      uint32_t ref = now;
+      if (honda_pt_steer_fired && ((now - honda_pt_steer_last_fire_ts) < HONDA_PT_STEER_RETRY_WINDOW_US)) {
+        ref = honda_pt_steer_last_fire_ts + honda_pt_steer_lead_us;
+      }
+      if (honda_pt_steer_last_rx_ts != 0U) {
+        uint32_t dt = ref - honda_pt_steer_last_rx_ts;
+        if ((dt >= HONDA_PT_STEER_PERIOD_MIN_US) && (dt <= HONDA_PT_STEER_PERIOD_MAX_US)) {
+          int32_t err = (int32_t)dt - (int32_t)honda_pt_steer_period_us;
+          honda_pt_steer_period_us = (uint32_t)((int32_t)honda_pt_steer_period_us + err / 8);
+        }
+      }
+      honda_pt_steer_fired = false;
+      honda_pt_steer_obs_cnt = radar_cnt;
+      honda_pt_steer_obs_valid = true;
+      honda_pt_steer_last_rx_ts = ref;
+      honda_pt_steer_radar_cnt = radar_cnt;
+      honda_pt_steer_fire_ts = ref + honda_pt_steer_period_us - honda_pt_steer_lead_us;
+    }
+  } else {
+    // Legacy post-RX path: arm after the radar frame, fire a fixed delay later.
+    if (is_radar_steer) {
+      if (honda_pt_steer_pending) {
+        honda_pt_steer_radar_cnt = radar_cnt;
+        honda_pt_steer_fire_ts = now + HONDA_PT_STEER_BYPASS_DELAY_US;
+        honda_pt_steer_armed = true;
+      } else {
+        honda_pt_steer_armed = false;
+      }
+    }
+    if (honda_pt_steer_armed && ((int32_t)(now - honda_pt_steer_fire_ts) >= 0)) {
       honda_pt_steer_armed = false;
+      honda_pt_steer_tx(now);
     }
   }
-  if (honda_pt_steer_armed && ((int32_t)(now - honda_pt_steer_fire_ts) >= 0)) {
-    honda_pt_steer_armed = false;
-    uint32_t age_us = now - honda_pt_steer_ts;
-    if (honda_pt_steer_pending && (controls_allowed || controls_allowed_lateral) &&
-        (age_us < HONDA_PT_STEER_BYPASS_TIMEOUT_US)) {
-      CANPacket_t out = honda_pt_steer_buf;
-      uint8_t next_cnt = (honda_pt_steer_radar_cnt + 1U) & 0x3U;
-      out.data[4] = (uint8_t)(next_cnt << 4U);
-      // Recompute 4-bit Honda checksum for 0xE4 (len 5)
-      uint8_t sum = 0xEU + 0x4U;
-      for (uint32_t j = 0U; j < 5U; j++) {
-        uint8_t b = out.data[j];
-        sum += (uint8_t)(b & 0xFU) + (uint8_t)(b >> 4U);
-      }
-      out.data[4] |= (uint8_t)((8U - sum) & 0xFU);
-      can_set_checksum(&out);
-      tx_buffer_overflow += can_push(can_queues[1], &out) ? 0U : 1U;
-      process_can(CAN_NUM_FROM_BUS_NUM(1));
+
+  // Lead feedback: while requesting torque, an inactive EPS means the radar's copy won. Fire
+  // earlier (larger lead); back off slowly when winning. Evaluated once per radar frame.
+  if (radar_new && honda_pt_steer_predictive() && honda_pt_steer_pending &&
+      ((honda_pt_steer_buf.data[2] & 0x80U) != 0U)) {
+    if (!honda_pt_steer_eps_active) {
+      uint32_t next = honda_pt_steer_lead_us + HONDA_PT_STEER_LEAD_STEP_UP_US;
+      honda_pt_steer_lead_us = (next > HONDA_PT_STEER_LEAD_MAX_US) ? HONDA_PT_STEER_LEAD_MAX_US : next;
     } else {
-      honda_pt_steer_pending = false;
+      honda_pt_steer_lead_us = (honda_pt_steer_lead_us > (HONDA_PT_STEER_LEAD_MIN_US + HONDA_PT_STEER_LEAD_STEP_DOWN_US))
+                               ? (honda_pt_steer_lead_us - HONDA_PT_STEER_LEAD_STEP_DOWN_US)
+                               : HONDA_PT_STEER_LEAD_MIN_US;
     }
   }
 }
